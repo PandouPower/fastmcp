@@ -75,9 +75,12 @@ def _is_continuation_leg(context: MiddlewareContext[Any]) -> bool:
 # session transforms and component auth, still resolves to that key. A disabled
 # component, or another version taking over a versionless request, falls
 # through to `call_next`. A mounted server's component can carry the same `key`
-# as the one it shadows, so the mounted server is part of the producer identity
-# too. Without a server there is nothing to resolve, so the entry is served as
-# before.
+# as the one it shadows, so the mount it came through is part of the producer
+# identity too. That mount is named by its position in the server's provider
+# tree, not by object identity: independently built replicas of the same app
+# construct the same tree and must agree on the producer to share a cache
+# backend. Without a server there is nothing to resolve, so the entry is served
+# as before.
 _NO_SERVER_PRODUCER = "__no_server__"
 
 
@@ -91,14 +94,49 @@ def _mounted_server(component: Any) -> Any | None:
     return None
 
 
-def _producer_identity(component: Any) -> str | None:
+def _mount_path(root: Any, target: Any) -> str | None:
+    """Position of the provider serving `target` in `root`'s provider tree.
+
+    Positions follow construction order, so equivalent servers built by
+    separate replicas agree on them, unlike object ids. Returns None when
+    `target` is not reachable through `root`'s providers.
+    """
+    from fastmcp.server.providers.aggregate import AggregateProvider
+    from fastmcp.server.providers.fastmcp_provider import FastMCPProvider
+    from fastmcp.server.providers.wrapped_provider import _WrappedProvider
+
+    pending: list[tuple[Any, str]] = [(root, "")]
+    seen: set[int] = set()
+    while pending:
+        node, prefix = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        for index, provider in enumerate(node.providers):
+            path = f"{prefix}{index}"
+            inner = provider
+            while isinstance(inner, _WrappedProvider):
+                inner = inner._inner
+            if isinstance(inner, FastMCPProvider):
+                if inner.server is target:
+                    return path
+                pending.append((inner.server, f"{path}."))
+            elif isinstance(inner, AggregateProvider):
+                pending.append((inner, f"{path}."))
+    return None
+
+
+def _producer_identity(component: Any, root: Any) -> str | None:
     """Identity of the component that answered a lookup, or None if it did not."""
     if component is None:
         return None
-    server = _mounted_server(component)
-    if server is None:
+    mounted = _mounted_server(component)
+    if mounted is None:
         return component.key
-    return f"{component.key}@{id(server)}"
+    path = _mount_path(root, mounted)
+    if path is None:
+        return None
+    return f"{component.key}@{path}"
 
 
 async def _tool_producer(
@@ -114,7 +152,7 @@ async def _tool_producer(
     if tool is None and (hashed := parse_hashed_backend_name(name)) is not None:
         digest, local_name = hashed
         tool = await server.get_tool_by_hash(digest, local_name, version=version)
-    return _producer_identity(tool)
+    return _producer_identity(tool, server)
 
 
 async def _resource_producer(
@@ -128,13 +166,13 @@ async def _resource_producer(
     version = _requested_version(context.message.meta)
     resource, exists = await server._lookup_resource(uri, version=version)
     if resource is not None:
-        return _producer_identity(resource)
+        return _producer_identity(resource, server)
     # A hidden concrete resource shadows templates for its URI, as in
     # `FastMCP.read_resource`.
     if exists:
         return None
     template = await server.get_resource_template(uri, version=version)
-    return _producer_identity(template)
+    return _producer_identity(template, server)
 
 
 async def _prompt_producer(
@@ -143,9 +181,10 @@ async def _prompt_producer(
     fastmcp_ctx = context.fastmcp_context
     if fastmcp_ctx is None:
         return _NO_SERVER_PRODUCER
+    server = fastmcp_ctx.fastmcp
     version = _requested_version(context.message.meta)
-    prompt = await fastmcp_ctx.fastmcp.get_prompt(context.message.name, version)
-    return _producer_identity(prompt)
+    prompt = await server.get_prompt(context.message.name, version)
+    return _producer_identity(prompt, server)
 
 
 def _same_producer(cached: str | None, current: str | None) -> bool:

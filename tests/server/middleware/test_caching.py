@@ -1565,6 +1565,72 @@ class TestMountedTwinIsNotServedFromCache:
             )
 
 
+class TestMountedProducerIdentityIsStableAcrossInstances:
+    """Independently constructed equivalent servers sharing a cache backend
+    must derive the same producer for a mounted component; a process-local
+    identity makes each replica reject and overwrite the other's entries."""
+
+    def _server(self, storage: MemoryStore, executions: list[str]) -> FastMCP:
+        parent = FastMCP("ReplicaParent")
+        child = FastMCP("ReplicaChild")
+        parent.add_middleware(ResponseCachingMiddleware(cache_storage=storage))
+
+        @child.tool(name="mounted_tool")
+        def mounted_tool() -> str:
+            executions.append("tool")
+            return "mounted tool"
+
+        @child.resource("data://mounted")
+        def mounted_resource() -> str:
+            executions.append("resource")
+            return "mounted resource"
+
+        @child.prompt(name="mounted_prompt")
+        def mounted_prompt() -> str:
+            executions.append("prompt")
+            return "mounted prompt"
+
+        parent.mount(child)
+        return parent
+
+    async def test_tool(self):
+        storage = MemoryStore()
+        executions: list[str] = []
+        async with Client(self._server(storage, executions)) as first:
+            one = await first.call_tool("mounted_tool", {})
+        async with Client(self._server(storage, executions)) as second:
+            two = await second.call_tool("mounted_tool", {})
+        assert one.content == [TextContent(type="text", text="mounted tool")]
+        assert two.content == one.content
+        assert executions == ["tool"]
+
+    async def test_resource(self):
+        storage = MemoryStore()
+        executions: list[str] = []
+        async with Client(self._server(storage, executions)) as first:
+            one = await first.read_resource("data://mounted")
+        async with Client(self._server(storage, executions)) as second:
+            two = await second.read_resource("data://mounted")
+        assert isinstance(one[0], TextResourceContents)
+        assert one[0].text == "mounted resource"
+        assert isinstance(two[0], TextResourceContents)
+        assert two[0].text == "mounted resource"
+        assert executions == ["resource"]
+
+    async def test_prompt(self):
+        storage = MemoryStore()
+        executions: list[str] = []
+        async with Client(self._server(storage, executions)) as first:
+            one = await first.get_prompt("mounted_prompt")
+        async with Client(self._server(storage, executions)) as second:
+            two = await second.get_prompt("mounted_prompt")
+        assert one.messages[0].content == TextContent(
+            type="text", text="mounted prompt"
+        )
+        assert two.messages[0].content == one.messages[0].content
+        assert executions == ["prompt"]
+
+
 class TestCachedResultsFollowTheResolvedVersion:
     """A versionless request cached from one version must not be replayed once
     another version answers that request."""
